@@ -199,7 +199,9 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 				if (typeof sessionId === 'string' && sessionId !== '' && typeof inputActions?.addAttachments === 'function') {
 					const conversation = conversationService(sessionId)
 					if (conversation !== undefined && typeof conversation.createDrafts === 'function') {
-						const drafts = conversation.createDrafts(sessionId, [file])
+						// uploadImages 必须显式给 true：DSH 0.3.0 起不传它，图片只留在浏览器，
+						// 发送时内联成 base64，附件库里没有对象，账本里那条记录就指向不存在的文件。
+						const drafts = conversation.createDrafts(sessionId, [file], true)
 						const ids = (Array.isArray(drafts) ? drafts : []).map((draft) => draft?.id).filter((id) => typeof id === 'string')
 						if (ids.length > 0) {
 							if (inputActions.addAttachments(ids) === true) {

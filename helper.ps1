@@ -757,7 +757,7 @@ try {
 } catch {
   $hotkeyRegistered = $false
 }
-Write-SnapLog ("helper ready v0.4.12 (cover-first, global hotkey={0})" -f $hotkeyRegistered)
+Write-SnapLog ("helper ready v0.5.0 (cover-first, global hotkey={0})" -f $hotkeyRegistered)
 $stdout.WriteLine('ready')
 $stdout.Flush()
 
