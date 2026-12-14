@@ -31,6 +31,7 @@ public static class SnapDpi {
   [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc callback, IntPtr lParam);
   [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
   [DllImport("dwmapi.dll")] public static extern int DwmFlush();
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attr, out RECT rect, int size);
   [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);
   [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool altTab);
@@ -478,20 +479,56 @@ function Update-CaptureRects {
       if ($w -le 0 -or $h -le 0) { continue }
       # 外扩 24px：DWM 窗口阴影画在窗口矩形外面，不一起重抓会留下一圈鬼影
       $pad = 24
-      $cl = [Math]::Max([int]$rect.Left - $pad, $Bounds.Left)
-      $ct = [Math]::Max([int]$rect.Top - $pad, $Bounds.Top)
-      $cr = [Math]::Min([int]$rect.Right + $pad, $Bounds.Right)
-      $cb = [Math]::Min([int]$rect.Bottom + $pad, $Bounds.Bottom)
-      $cw = $cr - $cl
-      $ch = $cb - $ct
-      if ($cw -le 0 -or $ch -le 0) { continue }
-      $ok = [SnapBlit]::BitBlt(
-        $script:snap.memDc, ($cl - $Bounds.Left), ($ct - $Bounds.Top), $cw, $ch,
-        $script:snap.screenDc, $cl, $ct, [SnapBlit]::SRCCOPY
-      )
-      if ($ok) {
-        $patched++
-        $script:snap.form.Invalidate((New-Object System.Drawing.Rectangle(($cl - $Bounds.Left), ($ct - $Bounds.Top), $cw, $ch)))
+      # 可见窗口矩形（DWM 扩展边框）：最大化窗口的可见范围到工作区为止，
+      # 不含 GetWindowRect 多出来的那圈不可见边框，用它判断有没有真的盖住任务栏。
+      $vis = [SnapDpi+RECT]::new()
+      $dwmOk = $false
+      try { $dwmOk = ([SnapDpi]::DwmGetWindowAttribute([IntPtr]$entry.hwnd, 9, [ref]$vis, 16) -eq 0) } catch { $dwmOk = $false }
+      if (-not $dwmOk) {
+        $vis = $rect
+        # DWM 取不到时，最大化窗口的 GetWindowRect 含不可见边框，按工作区算
+        try { if ([SnapDpi]::IsZoomed([IntPtr]$entry.hwnd)) { $vis.Bottom = $vis.Top; } } catch { }
+      }
+      $left = [int]$rect.Left - $pad
+      $top = [int]$rect.Top - $pad
+      $right = [int]$rect.Right + $pad
+      $bottom = [int]$rect.Bottom + $pad
+      # 任务栏（时钟/天气块）在窗口下方，隐藏窗口时它会重绘；把它排进补抓范围，
+      # 读到的就是重绘中的半帧（日期行出现重影）。补抓按显示器逐一裁剪，每块屏
+      # 取它的 WorkingArea（天然不含任务栏）；跨屏窗口在每块屏上各补一块，
+      # 不会被裁到只剩一块屏。只有可见窗口真的盖住该屏任务栏（全屏窗口）时才放开。
+      foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
+        try {
+          $sb = $screen.Bounds
+          $area = $screen.WorkingArea
+          # 只看可见窗口在「这块屏上」的那部分有没有越出工作区；
+          # 窗口在别的屏上时不参与这一块屏的判断，否则会误判成盖住任务栏。
+          $vcl = [Math]::Max([int]$vis.Left, [int]$sb.Left)
+          $vct = [Math]::Max([int]$vis.Top, [int]$sb.Top)
+          $vcr = [Math]::Min([int]$vis.Right, [int]$sb.Right)
+          $vcb = [Math]::Min([int]$vis.Bottom, [int]$sb.Bottom)
+          $coversTaskbar = $false
+          if ($vcr -gt $vcl -and $vcb -gt $vct) {
+            $coversTaskbar = ($vcr -gt $area.Right) -or ($vcb -gt $area.Bottom) -or ($vcl -lt $area.Left) -or ($vct -lt $area.Top)
+          }
+          $limit = $area
+          if ($coversTaskbar) { $limit = $sb }
+          $cl = [Math]::Max($left, [Math]::Max($limit.Left, $Bounds.Left))
+          $ct = [Math]::Max($top, [Math]::Max($limit.Top, $Bounds.Top))
+          $cr = [Math]::Min($right, [Math]::Min($limit.Right, $Bounds.Right))
+          $cb = [Math]::Min($bottom, [Math]::Min($limit.Bottom, $Bounds.Bottom))
+          $cw = $cr - $cl
+          $ch = $cb - $ct
+          if ($cw -le 0 -or $ch -le 0) { continue }
+          $ok = [SnapBlit]::BitBlt(
+            $script:snap.memDc, ($cl - $Bounds.Left), ($ct - $Bounds.Top), $cw, $ch,
+            $script:snap.screenDc, $cl, $ct, [SnapBlit]::SRCCOPY
+          )
+          if ($ok) {
+            $patched++
+            $script:snap.form.Invalidate((New-Object System.Drawing.Rectangle(($cl - $Bounds.Left), ($ct - $Bounds.Top), $cw, $ch)))
+          }
+        } catch { }
       }
     } catch { }
   }
@@ -757,7 +794,7 @@ try {
 } catch {
   $hotkeyRegistered = $false
 }
-Write-SnapLog ("helper ready v0.5.0 (cover-first, global hotkey={0})" -f $hotkeyRegistered)
+Write-SnapLog ("helper ready v0.5.1 (cover-first, global hotkey={0})" -f $hotkeyRegistered)
 $stdout.WriteLine('ready')
 $stdout.Flush()
 
