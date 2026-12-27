@@ -181,6 +181,24 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 			return undefined
 		}
 
+		/**
+		 * 0.4 起只有普通会话会把图片先传到附件库；可继续的子代理会话（subagent）
+		 * 的图片随消息内联。这里跟官方输入框一样读 Session 快照判断；
+		 * 老版本没有 binding() 或快照没有 subagent 字段时保持原先的 true。
+		 */
+		function sessionAcceptsImageUploads(ctx, sessionId) {
+			try {
+				const sessions = ctx?.sessions ?? ctx?.get?.('sessions')
+				const snapshot = sessions?.binding?.(sessionId)?.session?.getSnapshot?.()
+				if (snapshot !== null && typeof snapshot === 'object' && 'subagent' in snapshot) {
+					return snapshot.subagent === null
+				}
+			} catch {
+				/* 取不到会话快照时沿用旧行为 */
+			}
+			return true
+		}
+
 		function editorElement() {
 			return document.querySelector('[data-lexical-editor="true"]') ?? document.querySelector('[contenteditable="true"]')
 		}
@@ -199,9 +217,14 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 				if (typeof sessionId === 'string' && sessionId !== '' && typeof inputActions?.addAttachments === 'function') {
 					const conversation = conversationService(sessionId)
 					if (conversation !== undefined && typeof conversation.createDrafts === 'function') {
-						// uploadImages 必须显式给 true：DSH 0.3.0 起不传它，图片只留在浏览器，
-						// 发送时内联成 base64，附件库里没有对象，账本里那条记录就指向不存在的文件。
-						const drafts = conversation.createDrafts(sessionId, [file], true)
+						// 普通会话的 uploadImages 必须显式为 true：DSH 0.3.0 起不传它，
+						// 图片只留在浏览器，发送时内联成 base64，附件库里没有对象，账本那条记录
+						// 就指向不存在的文件。DSH 0.4.0 起子代理会话不接受上传，改传 false 随消息内联。
+						const drafts = conversation.createDrafts(
+							sessionId,
+							[file],
+							sessionAcceptsImageUploads(pluginCtx, sessionId),
+						)
 						const ids = (Array.isArray(drafts) ? drafts : []).map((draft) => draft?.id).filter((id) => typeof id === 'string')
 						if (ids.length > 0) {
 							if (inputActions.addAttachments(ids) === true) {
@@ -510,7 +533,7 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 		exports.name = 'dsh-print-screen'
 		exports.inject = inject
 		exports.apply = apply
-		exports.__test = { shortcutIntent, timestampName }
+		exports.__test = { shortcutIntent, timestampName, sessionAcceptsImageUploads }
 		return module.exports
 	},
 })

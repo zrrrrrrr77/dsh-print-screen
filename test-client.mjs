@@ -100,6 +100,22 @@ assert.equal(shortcutIntent({ ...base, key: "!", shiftKey: true, ctrlKey: false 
 const { timestampName } = exports.__test;
 assert.match(timestampName(), /^screenshot-\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}\.png$/);
 
+// 0.4.0 的图片上传规则：普通会话上传，可继续的子代理会话随消息内联；
+// 没有会话快照的旧版本保持原来的 true。
+const { sessionAcceptsImageUploads } = exports.__test;
+const withSubagent = (subagent) => ({
+	sessions: { binding: () => ({ session: { getSnapshot: () => ({ subagent }) } }) },
+});
+assert.equal(sessionAcceptsImageUploads(withSubagent(null), "session-1"), true);
+assert.equal(sessionAcceptsImageUploads(withSubagent({ address: {} }), "session-1"), false);
+assert.equal(sessionAcceptsImageUploads({}, "session-1"), true);
+assert.equal(sessionAcceptsImageUploads(undefined, "session-1"), true);
+assert.equal(
+	sessionAcceptsImageUploads({ sessions: { binding: () => { throw new Error("disposed"); } } }, "session-1"),
+	true,
+	"a failing session lookup must not break insertion",
+);
+
 // apply() 注册插槽
 const registrations = [];
 const ctx = {
