@@ -88,6 +88,49 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 
 		const mountPoints = new Map()
 		let activeSessionId
+		let lastFocusAt = 0
+
+		function parseHotkeyEventData(value) {
+			if (typeof value !== 'string' || value === '') return undefined
+			try {
+				const id = JSON.parse(value)?.id
+				return typeof id === 'string' &&
+					/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(id)
+					? id.toLowerCase()
+					: undefined
+			} catch {
+				return undefined
+			}
+		}
+
+		function parseMatchedHeader(value) {
+			if (typeof value !== 'string' || !/^\d+$/.test(value)) return undefined
+			const parsed = Number.parseInt(value, 10)
+			return Number.isFinite(parsed) ? parsed : undefined
+		}
+
+		function priorityTimestamp(value) {
+			if (typeof value !== 'number' || !Number.isFinite(value)) return 0
+			return Math.max(0, Math.min(Math.floor(value), Number.MAX_SAFE_INTEGER))
+		}
+
+		/** 当前页面的热键优先级：是否聚焦、最近一次激活时间、页面是否可见。 */
+		function hotkeyPrioritySnapshot() {
+			return {
+				focused: typeof document.hasFocus === 'function' ? document.hasFocus() === true : false,
+				lastFocusAt,
+				visible: document.visibilityState === undefined || document.visibilityState === 'visible',
+			}
+		}
+
+		/** 热键请求附带的优先级字段；宿主的仲裁窗口用它们选出最可能是当前页的页面。 */
+		function hotkeyPriorityPayload(priority) {
+			return {
+				hotkeyFocused: priority?.focused === true,
+				hotkeyLastFocusAt: priorityTimestamp(priority?.lastFocusAt),
+				hotkeyVisible: priority?.visible === true,
+			}
+		}
 
 		/** 当前会话的工作目录（装了 dsh-session-folder 时就是会话自己的文件夹）。 */
 		function sessionCwd(sessionId) {
@@ -101,15 +144,17 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 			}
 		}
 
-		async function requestCapture(hide, fileName, saveDir, sessionId) {
+		async function requestCapture(hide, fileName, saveDir, sessionId, hotkeyId, priority) {
 			// 助手卡住时不要让按钮一直转：120 秒后主动放弃
 			const controller = new AbortController()
 			const timer = setTimeout(() => controller.abort(), 120_000)
 			try {
+				const body = { hide: hide !== false, fileName, saveDir, sessionId, hotkeyId }
+				if (hotkeyId !== undefined) Object.assign(body, hotkeyPriorityPayload(priority))
 				const response = await fetch(ENDPOINT, {
 					method: 'POST',
 					headers: { 'Content-Type': 'application/json' },
-					body: JSON.stringify({ hide: hide !== false, fileName, saveDir, sessionId }),
+					body: JSON.stringify(body),
 					signal: controller.signal,
 				})
 				if (response.status === 204) return null
@@ -137,7 +182,9 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 						savedPath = savedHeader
 					}
 				}
-				return { blob, savedPath, sha, width, height }
+				const matched = parseMatchedHeader(response.headers.get('X-Screenshot-Matched'))
+				const hideFailed = parseMatchedHeader(response.headers.get('X-Screenshot-Hide-Failed'))
+				return { blob, savedPath, sha, width, height, matched, hideFailed }
 			} catch (error) {
 				if (error?.name === 'AbortError') throw new Error('截图超时了，请重试')
 				throw error
@@ -146,8 +193,30 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 			}
 		}
 
+		/**
+		 * 收到全局热键广播但本页不能执行时向宿主报到：没有 composer、或本页已在截图。
+		 * 宿主据此立即完成多页面仲裁，不必等满超时；失败也无妨，宿主有超时兜底。
+		 */
+		function declineHotkey(hotkeyId) {
+			if (typeof hotkeyId !== 'string') return
+			try {
+				void fetch(ENDPOINT, {
+					method: 'POST',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ hotkeyId, hotkeyDecline: true }),
+					keepalive: true,
+				}).catch(() => {})
+			} catch {
+				/* 报到失败由宿主超时兜底 */
+			}
+		}
+
 		function installActivityTracking() {
+			const markActive = () => {
+				lastFocusAt = Date.now()
+			}
 			const track = (event) => {
+				markActive()
 				const target = event.target
 				if (!(target instanceof Element)) return
 				for (const [sessionId, mount] of mountPoints) {
@@ -159,6 +228,17 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 			}
 			document.addEventListener('pointerdown', track, true)
 			document.addEventListener('focusin', track, true)
+			window.addEventListener('focus', markActive, true)
+			const onVisibility = () => {
+				if (document.visibilityState === 'visible') markActive()
+			}
+			document.addEventListener('visibilitychange', onVisibility)
+			return () => {
+				document.removeEventListener('pointerdown', track, true)
+				document.removeEventListener('focusin', track, true)
+				window.removeEventListener('focus', markActive, true)
+				document.removeEventListener('visibilitychange', onVisibility)
+			}
 		}
 
 		// ------------------------------------------------------------ insertion
@@ -318,7 +398,16 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 			}
 		}
 
-		async function runCapture(sessionId, inputActions, hide) {
+		function captureTargetNotice(hide, result) {
+			if (hide === false) return ''
+			if (result?.matched === 0) return '未找到可隐藏的 DSH 窗口，本次截图没有隐藏窗口画面'
+			if (Number.isInteger(result?.hideFailed) && result.hideFailed > 0) {
+				return `有 ${result.hideFailed} 个 DSH 窗口未能隐藏，本次截图可能包含窗口画面`
+			}
+			return ''
+		}
+
+		async function runCapture(sessionId, inputActions, hide, hotkeyId, priority) {
 			if (capturing) return
 			capturing = true
 			const mount = mountPoints.get(sessionId)
@@ -331,15 +420,20 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 					fileName,
 					SAVE_TO_SESSION ? sessionCwd(sessionId) : undefined,
 					sessionId,
+					hotkeyId,
+					priority,
 				)
 				if (result === null) return
 				const file = new File([result.blob], fileName, { type: 'image/png' })
 				const outcome = await insertImage(file, sessionId, inputActions ?? mount?.inputActions)
 				await recordShot(result, file, sessionId, outcome)
 				const saved = result.savedPath === undefined ? '' : '（已存到会话文件夹）'
-				// 成功插入时不打扰用户，不弹提示；只有需要用户动手或失败才提示
-				if (outcome === 'clipboard') toast(`已复制到剪贴板，按 Ctrl+V 粘贴${saved}`)
-				else if (outcome === 'failed') toast('没能插入输入框，截图也没有复制成功', 'error')
+				const targetNotice = captureTargetNotice(hide, result)
+				const noticeSuffix = targetNotice === '' ? '' : `（${targetNotice}）`
+				// 正常成功插入不打扰用户；找不到目标、隐藏失败或需要手动粘贴时必须提示
+				if (outcome === 'clipboard') toast(`已复制到剪贴板，按 Ctrl+V 粘贴${saved}${noticeSuffix}`)
+				else if (outcome === 'failed') toast(`没能插入输入框，截图也没有复制成功${noticeSuffix}`, 'error')
+				else if (targetNotice !== '') toast(targetNotice, 'error')
 			} catch (error) {
 				toast(error?.message ?? String(error), 'error')
 			} finally {
@@ -393,9 +487,17 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 				const element = holder.current
 				if (element === null || typeof sessionId !== 'string' || sessionId === '') return undefined
 				const slot = element.closest?.('[data-slot="conversation.input.left"]') ?? element.parentElement
-				mountPoints.set(sessionId, { root: composerRootOf(slot ?? element), slot, setBusy, inputActions })
+				const mount = { root: composerRootOf(slot ?? element), slot, setBusy, inputActions }
+				mountPoints.set(sessionId, mount)
+				const activeMount = typeof activeSessionId === 'string' ? mountPoints.get(activeSessionId) : undefined
+				if (activeMount === undefined || (mountIsVisible(mount) && !mountIsVisible(activeMount))) {
+					activeSessionId = sessionId
+				}
 				return () => {
 					mountPoints.delete(sessionId)
+					if (activeSessionId === sessionId) {
+						activeSessionId = chooseSessionId(document.activeElement, undefined, mountPoints)
+					}
 				}
 			}, [sessionId, inputActions])
 
@@ -439,41 +541,78 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 		}
 
 		/**
-		 * 快捷键该落到哪个会话：先看当前焦点在哪个输入框里，
-		 * 焦点判断不出来才退回“最后点过的会话”。
-		 * 只用缓存的话，点侧栏切了会话再按 Ctrl+Alt+1 会把图插到上一个会话。
+		 * composer 是否还挂载且可见。DSH 切换会话时旧会话的 composer 可能仍留在
+		 * DOM 里但被隐藏，所以不能只凭 mountPoints 里有没有来判断。
 		 */
-		function targetSessionId() {
-			const active = document.activeElement
-			if (active !== null && active !== undefined && active !== document.body) {
-				for (const [sessionId, mount] of mountPoints) {
-					if (mount.root !== undefined && mount.root !== null && mount.root.contains(active)) return sessionId
+		function mountIsVisible(mount) {
+			const root = mount?.root ?? mount?.slot
+			if (root === undefined || root === null) return true
+			try {
+				if (root.isConnected === false) return false
+				if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return false
+			} catch {
+				/* 取不到布局信息时按可见处理，避免在旧环境里静默失效 */
+			}
+			return true
+		}
+
+		/**
+		 * 选出这次快捷键/全局热键该落到哪个会话。
+		 * 优先当前焦点所在的 composer；否则用最后激活且仍可见的会话；
+		 * 再不行就退回最后一个可见 composer，绝不给已卸载的旧会话。
+		 */
+		function chooseSessionId(activeElement, activeSession, mounts) {
+			if (activeElement !== null && activeElement !== undefined && activeElement !== document.body) {
+				for (const [sessionId, mount] of mounts) {
+					// 旧会话的 composer 切走后可能仍留在 DOM 里并保留焦点；隐藏的 composer 不能因为
+					// activeElement 还落在里面就被当成当前会话。
+					if (mountIsVisible(mount) && mount.root !== undefined && mount.root !== null && mount.root.contains(activeElement)) {
+						return sessionId
+					}
 				}
 			}
-			return activeSessionId
+			const activeMount = typeof activeSession === 'string' ? mounts.get(activeSession) : undefined
+			if (activeMount !== undefined && mountIsVisible(activeMount)) return activeSession
+			let lastVisible
+			for (const [sessionId, mount] of mounts) {
+				if (mountIsVisible(mount)) lastVisible = sessionId
+			}
+			if (lastVisible !== undefined) return lastVisible
+			if (activeMount !== undefined) return activeSession
+			return undefined
+		}
+
+		/**
+		 * 快捷键该落到哪个会话：先看当前焦点在哪个输入框里，
+		 * 焦点判断不出来才退回仍可见的活动会话，避免切到别的会话后插错或静默失效。
+		 */
+		function targetSessionId() {
+			return chooseSessionId(document.activeElement, activeSessionId, mountPoints)
 		}
 
 		function installShortcut() {
+			const onKeydown = (event) => {
+				const intent = shortcutIntent(event)
+				if (intent === null) return
+				const sessionId = targetSessionId()
+				if (typeof sessionId !== 'string') {
+					toast('先打开一个会话再截图', 'error')
+					return
+				}
+				// 先吃掉这次按键：按钮可能还没挂载（刚切会话/还在渲染），
+				// 但 Ctrl+Alt+1 不该漏给浏览器或别的程序
+				event.preventDefault()
+				event.stopPropagation()
+				const mount = mountPoints.get(sessionId)
+				if (mount === undefined) return
+				runCapture(sessionId, mount.inputActions, intent.hide)
+			}
 			window.addEventListener(
 				'keydown',
-				(event) => {
-					const intent = shortcutIntent(event)
-					if (intent === null) return
-					const sessionId = targetSessionId()
-					if (typeof sessionId !== 'string') {
-						toast('先打开一个会话再截图', 'error')
-						return
-					}
-					// 先吃掉这次按键：按钮可能还没挂载（刚切会话/还在渲染），
-					// 但 Ctrl+Alt+1 不该漏给浏览器或别的程序
-					event.preventDefault()
-					event.stopPropagation()
-					const mount = mountPoints.get(sessionId)
-					if (mount === undefined) return
-					runCapture(sessionId, mount.inputActions, intent.hide)
-				},
+				onKeydown,
 				true,
 			)
+			return () => window.removeEventListener('keydown', onKeydown, true)
 		}
 
 		/**
@@ -484,21 +623,40 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 		 * 上面那个 keydown 分支，行为跟以前一样。
 		 */
 		function installGlobalTrigger() {
-			if (typeof EventSource !== 'function') return
+			if (typeof EventSource !== 'function') return () => {}
 			let source
 			try {
 				source = new EventSource(EVENTS_ENDPOINT)
 			} catch {
-				return
+				return () => {}
 			}
-			source.addEventListener('hotkey', () => {
-				// 同一台机器上只有一个助手能抢到 OS 热键（后来的注册会失败），
-				// 所以这里不用再做去重；DSH 最小化时也照常响应。
+			const onHotkey = (event) => {
+				const hotkeyId = parseHotkeyEventData(event.data)
+				if (hotkeyId === undefined) return
+				// 同一次广播会到达所有 DSH 页面（包括切到别的标签页后隐藏的 DSH 页）。
+				// 每个页面都要向宿主报到：能截图的带上焦点/最近激活/可见性参与仲裁，
+				// 不能截图的发 decline；宿主收齐后只让优先级最高的执行。
 				const sessionId = targetSessionId()
 				const mount = typeof sessionId === 'string' ? mountPoints.get(sessionId) : undefined
-				if (mount === undefined) return
-				runCapture(sessionId, mount.inputActions, true)
-			})
+				if (mount === undefined || capturing) {
+					declineHotkey(hotkeyId)
+					return
+				}
+				runCapture(sessionId, mount.inputActions, true, hotkeyId, hotkeyPrioritySnapshot())
+			}
+			source.addEventListener('hotkey', onHotkey)
+			return () => {
+				try {
+					source.removeEventListener('hotkey', onHotkey)
+				} catch {
+					/* 旧环境没有 removeEventListener */
+				}
+				try {
+					source.close?.()
+				} catch {
+					/* 连接已关闭 */
+				}
+			}
 		}
 
 		// ----------------------------------------------------------------- apply
@@ -508,9 +666,24 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 		function apply(ctx) {
 			pluginCtx = ctx
 			installStyle()
-			installShortcut()
-			installGlobalTrigger()
-			installActivityTracking()
+			const cleanups = [
+				installShortcut(),
+				installGlobalTrigger(),
+				installActivityTracking(),
+			].filter((cleanup) => typeof cleanup === 'function')
+			// 与宿主路由一样挂到插件生命周期：client 热重载/禁用时关闭 SSE、移除全局监听，
+			// 否则旧实例会继续接收热键并和新实例重复响应。
+			if (typeof ctx.effect === 'function') {
+				ctx.effect(() => () => {
+					for (const cleanup of cleanups.splice(0).reverse()) {
+						try {
+							cleanup()
+						} catch {
+							/* 已经卸载 */
+						}
+					}
+				}, 'dsh-print-screen: DOM listeners and hotkey stream')
+			}
 
 			ctx.slots.inject('conversation.input.left', () => {
 				try {
@@ -533,7 +706,18 @@ div:has(> [data-slot="conversation.input.left"]):has(> button[aria-haspopup="lis
 		exports.name = 'dsh-print-screen'
 		exports.inject = inject
 		exports.apply = apply
-		exports.__test = { shortcutIntent, timestampName, sessionAcceptsImageUploads }
+		exports.__test = {
+			shortcutIntent,
+			timestampName,
+			sessionAcceptsImageUploads,
+			parseMatchedHeader,
+			parseHotkeyEventData,
+			captureTargetNotice,
+			hotkeyPrioritySnapshot,
+			hotkeyPriorityPayload,
+			chooseSessionId,
+			mountIsVisible,
+		}
 		return module.exports
 	},
 })

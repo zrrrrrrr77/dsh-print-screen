@@ -70,11 +70,13 @@ while ($first.ElapsedMilliseconds -lt 8000) {
 }
 "冻结窗口出现: $($first.ElapsedMilliseconds)ms"
 if ($hwnd -ne [IntPtr]::Zero) {
+  # 等首帧 Paint 完成、helper 将 ready 设为 true 后再开始拖框。
+  Start-Sleep -Milliseconds 650
   [Probe]::PostMessage($hwnd, 0x0201, [IntPtr]::Zero, [Probe]::Point(10, 10)) | Out-Null
   Start-Sleep -Milliseconds 80
-  [Probe]::PostMessage($hwnd, 0x0200, [IntPtr]::Zero, [Probe]::Point(60, 40)) | Out-Null
+  [Probe]::PostMessage($hwnd, 0x0200, [IntPtr]1, [Probe]::Point(60, 40)) | Out-Null
   Start-Sleep -Milliseconds 80
-  [Probe]::PostMessage($hwnd, 0x0200, [IntPtr]::Zero, [Probe]::Point(110, 80)) | Out-Null
+  [Probe]::PostMessage($hwnd, 0x0200, [IntPtr]1, [Probe]::Point(110, 80)) | Out-Null
   Start-Sleep -Milliseconds 80
   [Probe]::PostMessage($hwnd, 0x0202, [IntPtr]::Zero, [Probe]::Point(110, 80)) | Out-Null
 }
@@ -95,9 +97,10 @@ while ($second.ElapsedMilliseconds -lt 8000) {
 "第二次冻结窗口出现: $($second.ElapsedMilliseconds)ms"
 if ($hwnd2 -ne [IntPtr]::Zero) {
   # 第二次也真的拖一次，验证复用了 DIB 的位图没有被上一次的窗体释放掉
+  Start-Sleep -Milliseconds 650
   [Probe]::PostMessage($hwnd2, 0x0201, [IntPtr]::Zero, [Probe]::Point(20, 20)) | Out-Null
   Start-Sleep -Milliseconds 60
-  [Probe]::PostMessage($hwnd2, 0x0200, [IntPtr]::Zero, [Probe]::Point(80, 60)) | Out-Null
+  [Probe]::PostMessage($hwnd2, 0x0200, [IntPtr]1, [Probe]::Point(80, 60)) | Out-Null
   Start-Sleep -Milliseconds 60
   [Probe]::PostMessage($hwnd2, 0x0202, [IntPtr]::Zero, [Probe]::Point(120, 90)) | Out-Null
 }

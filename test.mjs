@@ -1,18 +1,42 @@
 import assert from "node:assert/strict";
-import { apply, name, inject } from "./index.js";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { apply, name, inject, parseHelperReply } from "./index.js";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const routes = new Map();
 const ledgerDir = await mkdtemp(join(tmpdir(), "dsh-shot-ledger-"));
 const fakeSession = { id: "test-session" };
+// 默认一直返回会话/账本目录；竞态测试临时让 sessions.get 或 workingDirectory.get 改变返回值。
+let sessionResolveBudget = Infinity;
+let workingDirectorySequence = null;
 
 const ctx = {
 	logger: () => ({ info: () => {}, warn: () => {} }),
 	get(service) {
-		if (service === "sessions") return { get: (id) => (id === "test-session" ? fakeSession : undefined) };
-		if (service === "workingDirectory") return { get: (session) => (session === fakeSession ? ledgerDir : undefined) };
+		if (service === "sessions") {
+			return {
+				get: (id) => {
+					if (id !== "test-session") return undefined;
+					if (Number.isFinite(sessionResolveBudget)) {
+						if (sessionResolveBudget <= 0) return undefined;
+						sessionResolveBudget -= 1;
+					}
+					return fakeSession;
+				},
+			};
+		}
+		if (service === "workingDirectory") {
+			return {
+				get: (session) => {
+					if (session !== fakeSession) return undefined;
+					if (Array.isArray(workingDirectorySequence) && workingDirectorySequence.length > 0) {
+						return workingDirectorySequence.length > 1 ? workingDirectorySequence.shift() : workingDirectorySequence[0];
+					}
+					return ledgerDir;
+				},
+			};
+		}
 		return undefined;
 	},
 	webServer: {
@@ -24,6 +48,17 @@ const ctx = {
 
 assert.equal(name, "dsh-print-screen");
 assert.deepEqual(inject, ["webServer"]);
+
+// 5A：helper 协议解析——成功/取消带匹配计数，错误消息仍是 base64 UTF-8
+assert.deepEqual(parseHelperReply("7|ok|0"), { id: "7", status: "ok", message: undefined, matched: 0, hideFailed: undefined });
+assert.deepEqual(parseHelperReply("8|ok|2|0"), { id: "8", status: "ok", message: undefined, matched: 2, hideFailed: 0 });
+assert.deepEqual(parseHelperReply("9|ok|"), { id: "9", status: "ok", message: undefined, matched: undefined, hideFailed: undefined });
+assert.deepEqual(parseHelperReply("12|ok|2|1"), { id: "12", status: "ok", message: undefined, matched: 2, hideFailed: 1 });
+assert.equal(parseHelperReply("10|cancel|1").matched, 1);
+assert.equal(parseHelperReply("11|error|" + Buffer.from("boom", "utf8").toString("base64")).message, "boom");
+assert.equal(parseHelperReply("no-separator"), undefined);
+console.log("ok — helper reply protocol (matched count + error message)");
+
 apply(ctx);
 
 const health = routes.get("/api/dsh-print-screen/health");
@@ -36,7 +71,7 @@ assert.ok(health && capture && record, "routes registered");
 // PowerShell 5.1 对没有 BOM 的脚本按系统 ANSI 代码页解码，冻结画面上的中文提示会变成乱码。
 {
 	const { readFileSync } = await import("node:fs");
-	for (const file of ["helper.ps1", "test-hide.ps1", "test-helper.ps1", "test-drag.ps1"]) {
+	for (const file of ["helper.ps1", "test-hide.ps1", "test-helper.ps1", "test-drag.ps1", "test-target.ps1", "test-window.ps1"]) {
 		const bytes = readFileSync(new URL(`./${file}`, import.meta.url));
 		assert.ok(
 			bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf,
@@ -194,6 +229,74 @@ if (captureWorks) {
 	console.log("skip — session-folder copy tests need a working capture");
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// 同一次热键广播：多个页面带同一个 eventId 请求，宿主短暂仲裁选出最可能是当前页的那个；
+// 落选页面和延迟到达的重复请求都静默返回 204，不同事件仍由截图互斥得到 200/409。
+if (captureWorks) {
+	const duplicateId = "10000000-0000-4000-8000-000000000001";
+	const makeHotkeyShot = (hotkeyId, priority = {}) =>
+		callHandler(capture, { body: { hide: false, delayMs: 0, selfTest: true, hotkeyId, ...priority } });
+	const first = makeHotkeyShot(duplicateId);
+	const duplicate = makeHotkeyShot(duplicateId);
+	await Promise.all([first.run(), duplicate.run()]);
+	assert.deepEqual([first.state.status, duplicate.state.status].sort((a, b) => a - b), [200, 204]);
+	const delayed = makeHotkeyShot(duplicateId);
+	await delayed.run();
+	assert.equal(delayed.state.status, 204, "delayed duplicate hotkey request must stay claimed");
+
+	// 不同事件或手动点击没有共享 eventId，但宿主互斥仍只允许一个截图执行。
+	const left = makeHotkeyShot("10000000-0000-4000-8000-000000000002");
+	const right = makeHotkeyShot("10000000-0000-4000-8000-000000000003");
+	await Promise.all([left.run(), right.run()]);
+	assert.deepEqual([left.state.status, right.state.status].sort((a, b) => a - b), [200, 409]);
+	console.log("ok — hotkey eventId dedupe, delayed duplicates and host-wide capture mutex");
+
+	// 焦点优先：先到的后台页（未聚焦）不能抢走后到的聚焦页。
+	const focusId = "10000000-0000-4000-8000-000000000004";
+	const unfocused = makeHotkeyShot(focusId, { hotkeyFocused: false, hotkeyLastFocusAt: 900, hotkeyVisible: true });
+	const unfocusedRun = unfocused.run();
+	await sleep(15);
+	const focused = makeHotkeyShot(focusId, { hotkeyFocused: true, hotkeyLastFocusAt: 100, hotkeyVisible: true });
+	await Promise.all([unfocusedRun, focused.run()]);
+	assert.equal(focused.state.status, 200, "focused page must win over an earlier unfocused page");
+	assert.equal(unfocused.state.status, 204, "unfocused page must be silently ignored");
+	console.log("ok — hotkey arbitration: focused page beats an earlier background page");
+
+	// 最近激活优先：都未聚焦时，最近激活时间大的页面赢，即使它后到。
+	const recentId = "10000000-0000-4000-8000-000000000005";
+	const stale = makeHotkeyShot(recentId, { hotkeyFocused: false, hotkeyLastFocusAt: 1000, hotkeyVisible: true });
+	const staleRun = stale.run();
+	await sleep(15);
+	const recent = makeHotkeyShot(recentId, { hotkeyFocused: false, hotkeyLastFocusAt: 2000, hotkeyVisible: true });
+	await Promise.all([staleRun, recent.run()]);
+	assert.equal(recent.state.status, 200, "more recently active page must win");
+	assert.equal(stale.state.status, 204, "stale page must be silently ignored");
+	console.log("ok — hotkey arbitration: most recently active page wins");
+
+	// 都未聚焦且没有激活记录时，可见页面优先于隐藏页面。
+	const visibleId = "10000000-0000-4000-8000-000000000006";
+	const hidden = makeHotkeyShot(visibleId, { hotkeyFocused: false, hotkeyLastFocusAt: 0, hotkeyVisible: false });
+	const hiddenRun = hidden.run();
+	await sleep(15);
+	const shown = makeHotkeyShot(visibleId, { hotkeyFocused: false, hotkeyLastFocusAt: 0, hotkeyVisible: true });
+	await Promise.all([hiddenRun, shown.run()]);
+	assert.equal(shown.state.status, 200, "visible page must win when activity ties");
+	assert.equal(hidden.state.status, 204, "hidden page must lose to a visible page");
+	console.log("ok — hotkey arbitration: visible page wins an activity tie");
+
+	// 隐藏页仍可执行（Web 版切到别的标签页后 DSH 页就是 hidden），多个隐藏页按最近激活时间裁决。
+	const hiddenOnlyId = "10000000-0000-4000-8000-000000000007";
+	const hiddenOlder = makeHotkeyShot(hiddenOnlyId, { hotkeyFocused: false, hotkeyLastFocusAt: 300, hotkeyVisible: false });
+	const hiddenOlderRun = hiddenOlder.run();
+	await sleep(15);
+	const hiddenNewer = makeHotkeyShot(hiddenOnlyId, { hotkeyFocused: false, hotkeyLastFocusAt: 400, hotkeyVisible: false });
+	await Promise.all([hiddenOlderRun, hiddenNewer.run()]);
+	assert.equal(hiddenNewer.state.status, 200, "hidden pages must still be able to capture");
+	assert.equal(hiddenOlder.state.status, 204, "older hidden page must lose");
+	console.log("ok — hotkey arbitration: hidden pages still work and use recency");
+}
+
 // 跨站请求要被拒
 {
 	const { state, run } = callHandler(capture, { body: {}, headers: { origin: "https://evil.example" } });
@@ -255,6 +358,85 @@ if (captureWorks) {
 		assert.ok(state.status === 400 || state.status === 200, "bad record must not 500");
 	}
 	console.log("ok — malformed record requests rejected cleanly");
+}
+
+// record：记账在途会话被关闭——锁内校验发现会话已不存在，不再把条目写回旧账本
+{
+	const before = await readLedger();
+	sessionResolveBudget = 1;
+	const { state, run } = callHandler(record, {
+		body: { sessionId: "test-session", sha256: "e".repeat(64), inserted: true },
+	});
+	try {
+		await run();
+	} finally {
+		sessionResolveBudget = Infinity;
+	}
+	assert.equal(state.status, 200);
+	const payload = JSON.parse(Buffer.concat(state.chunks).toString());
+	assert.equal(payload.recorded, false);
+	assert.equal(payload.ledgerSaved, false);
+	assert.equal(payload.reason, "session-unavailable");
+	assert.equal((await readLedger()).length, before.length, "a closed session must not gain a ghost ledger entry");
+	console.log("ok — record does not append after the session disappears mid-request");
+}
+
+// record：记账在途会话换到别的目录（例如被移入回收站）——改写到新账本，旧账本不追加
+{
+	const dirA = await mkdtemp(join(tmpdir(), "dsh-shot-dirA-"));
+	const dirB = await mkdtemp(join(tmpdir(), "dsh-shot-dirB-"));
+	const before = (await readLedger()).length;
+	workingDirectorySequence = [dirA, dirB];
+	const { state, run } = callHandler(record, {
+		body: { sessionId: "test-session", sha256: "f".repeat(64), inserted: true },
+	});
+	try {
+		await run();
+	} finally {
+		workingDirectorySequence = null;
+	}
+	assert.equal(state.status, 200);
+	const payload = JSON.parse(Buffer.concat(state.chunks).toString());
+	assert.equal(payload.recorded, true);
+	assert.equal(payload.ledgerSaved, true);
+	assert.equal((await readLedger()).length, before, "the old ledger directory must not receive the entry");
+	const ledgerB = JSON.parse(await readFile(join(dirB, "screenshots.json"), "utf8"));
+	assert.equal(ledgerB.length, 1);
+	assert.equal(ledgerB[0].sessionId, "test-session");
+	assert.equal(ledgerB[0].sha256, "f".repeat(64));
+	await assert.rejects(readFile(join(dirA, "screenshots.json"), "utf8"), (error) => error?.code === "ENOENT");
+	await rm(dirA, { recursive: true, force: true });
+	await rm(dirB, { recursive: true, force: true });
+	console.log("ok — record follows a session moved to another working directory");
+}
+
+// record：附件库对象路径遵循 DSH_HOME（与 dsh-destroyer 的清理口径一致）
+{
+	const previousDshHome = process.env.DSH_HOME;
+	const isolatedHome = await mkdtemp(join(tmpdir(), "dsh-shot-home-"));
+	process.env.DSH_HOME = isolatedHome;
+	try {
+		const sha = "9".repeat(64);
+		const objectDir = join(isolatedHome, "attachments", "v1", "objects", sha.slice(0, 2));
+		await mkdir(objectDir, { recursive: true });
+		await writeFile(join(objectDir, sha), "png-bytes");
+		const { state, run } = callHandler(record, {
+			body: { sessionId: "test-session", sha256: sha, inserted: true },
+		});
+		await run();
+		const payload = JSON.parse(Buffer.concat(state.chunks).toString());
+		assert.equal(payload.objectPresent, true);
+		const ledger = await readLedger();
+		const entry = ledger[ledger.length - 1];
+		assert.equal(entry.sha256, sha);
+		assert.equal(entry.object, join(objectDir, sha));
+		assert.equal(entry.objectPresent, true);
+	} finally {
+		delete process.env.DSH_HOME;
+		if (previousDshHome !== undefined) process.env.DSH_HOME = previousDshHome;
+		await rm(isolatedHome, { recursive: true, force: true });
+	}
+	console.log("ok — record resolves the attachment object under DSH_HOME");
 }
 
 await rm(ledgerDir, { recursive: true, force: true });

@@ -63,7 +63,10 @@ function runProbe() {
 		child.stderr.on("data", (chunk) => {
 			err += chunk;
 		});
-		child.on("exit", (code) => (code === 0 ? resolve(out.trim()) : reject(new Error(`probe exit ${code}: ${err.trim()}`))));
+		child.on("exit", (code) => {
+			if (code === 0) resolve(out.trim());
+			else reject(new Error(`probe exit ${code}: stdout=${out.trim()} stderr=${err.trim()}`));
+		});
 	});
 }
 

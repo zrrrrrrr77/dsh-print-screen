@@ -42,11 +42,15 @@ if ($hwnd -eq [IntPtr]::Zero) {
   exit 1
 }
 
+# Visible 不等于可以框选：helper 要等首帧 Paint 完成才把 ready 设为 true。
+# 过早发送 WM_LBUTTONDOWN 会被正式代码有意忽略，后续 MouseUp 就无法形成选区。
+Start-Sleep -Milliseconds 650
+
 [SnapProbe]::PostMessage($hwnd, 0x0201, [IntPtr]::Zero, [SnapProbe]::Point(10, 10)) | Out-Null
 Start-Sleep -Milliseconds 60
-[SnapProbe]::PostMessage($hwnd, 0x0200, [IntPtr]::Zero, [SnapProbe]::Point(60, 40)) | Out-Null
+[SnapProbe]::PostMessage($hwnd, 0x0200, [IntPtr]1, [SnapProbe]::Point(60, 40)) | Out-Null
 Start-Sleep -Milliseconds 60
-[SnapProbe]::PostMessage($hwnd, 0x0200, [IntPtr]::Zero, [SnapProbe]::Point(110, 80)) | Out-Null
+[SnapProbe]::PostMessage($hwnd, 0x0200, [IntPtr]1, [SnapProbe]::Point(110, 80)) | Out-Null
 Start-Sleep -Milliseconds 60
 [SnapProbe]::PostMessage($hwnd, 0x0202, [IntPtr]::Zero, [SnapProbe]::Point(110, 80)) | Out-Null
 Write-Output "dragged on $hwnd"
